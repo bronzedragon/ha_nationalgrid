@@ -305,3 +305,7 @@ logger:
 ## Credits
 
 Originally based on [ryanmorash/ha_nationalgrid](https://github.com/ryanmorash/ha_nationalgrid) (archived). It now uses the actively maintained [py-nationalgrid](https://github.com/virtitnerd/py-nationalgrid) library and is built around National Grid's 15-minute AMI data endpoint. Thanks to everyone who has contributed fixes and reports.
+
+### Experimental AMI estimated costs (development fork)
+
+The verified electric AMI series has a companion `national_grid_us:{account_id}_{sp}_electric_hourly_cost` statistic. It estimates USD costs using the usage-weighted rate from up to three valid bills completed by each hour's local date. Bills with zero usage, invalid values, or negative charges are excluded. Hours before available rate history are not priced. Fixed charges, export credits and billing adjustments are not reconciled; this is not an actual bill total. The external cost metadata follows the existing unitless billed-cost convention. Select it as the total-cost statistic for verified hourly consumption after it is populated. The provisional series does not yet have cost support. For historical backfill, the available AMI fetch window limits what can be reconstructed; do not clear existing statistics.

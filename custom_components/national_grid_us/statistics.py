@@ -23,6 +23,7 @@ Import strategy:
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -178,6 +179,7 @@ async def async_import_meter_statistics(
             account_id,
             ami_readings,
             force_import_all=force_import_all,
+            bill_history=data.electric_bill_history.get(account_id, []),
         )
 
 
@@ -239,6 +241,7 @@ async def async_import_all_statistics(
                 ami_readings,
                 force_import_all=force_hourly_import,
                 is_midnight_refresh=is_midnight_refresh,
+                bill_history=data.electric_bill_history.get(account_id, []),
             )
 
     # Import interval read stats (electric only; always cleared and reimported)
@@ -264,6 +267,7 @@ async def _import_hourly_stats_electric(  # noqa: PLR0913
     *,
     force_import_all: bool = False,
     is_midnight_refresh: bool = False,
+    bill_history: list | None = None,
 ) -> None:
     """Import hourly AMI stats for electric, split by direction.
 
@@ -280,6 +284,12 @@ async def _import_hourly_stats_electric(  # noqa: PLR0913
         force_import_all=force_import_all,
         is_midnight_refresh=is_midnight_refresh,
     )
+
+    if bill_history:
+        await _import_verified_cost(
+            hass, service_point, account_id, readings, bill_history,
+            rewrite=force_import_all or is_midnight_refresh,
+        )
 
     has_negative = any(float(r.get("quantity", 0)) < 0 for r in readings)
     if has_negative:
@@ -796,6 +806,89 @@ def _resolve_billed_stat_info(
         unit,
         "energy",
     )
+
+
+def _electric_rate_history(records: list) -> list[tuple[date, float, float]]:
+    """Return valid completed bill dates, charges, and usage, newest first."""
+    by_end: dict[date, tuple[date, float, float]] = {}
+    for record in records:
+        end = _parse_bill_date(str(record.get("readDate", "")))
+        try:
+            usage = float(record.get("totalKwh", 0))
+            cost = float(record.get("totalCharges"))
+        except (TypeError, ValueError):
+            continue
+        if (
+            end is not None
+            and math.isfinite(usage)
+            and usage > 0
+            and math.isfinite(cost)
+            and cost >= 0
+        ):
+            by_end.setdefault(end, (end, cost, usage))
+    return sorted(by_end.values(), reverse=True)
+
+
+def _electric_rate_at(
+    history: list[tuple[date, float, float]], day: date
+) -> float | None:
+    """Estimate rate from up to three valid bills completed by that date."""
+    completed = [record for record in history if record[0] <= day][:3]
+    if not completed:
+        return None
+    return round(
+        sum(cost for _, cost, _ in completed)
+        / sum(usage for _, _, usage in completed),
+        4,
+    )
+
+
+async def _import_verified_cost(  # noqa: PLR0913
+    hass: HomeAssistant,
+    service_point: str,
+    account_id: str,
+    readings: list,
+    bill_history: list,
+    *,
+    rewrite: bool,
+) -> None:
+    """Import estimated costs using the same UTC usage buckets as verified AMI."""
+    history = _electric_rate_history(bill_history)
+    if not history:
+        return
+    stat_id = f"{DOMAIN}:{account_id}_{service_point}_electric_hourly_cost".lower()
+    name = f"{account_id}-{service_point} Electric Hourly Estimated Cost"
+    tz = dt_util.get_default_time_zone()
+    usage, _ = _build_hourly_stat_list(
+        readings, 0.0, 0.0, consumption_only=True
+    )
+    priced = []
+    for row in usage:
+        start = row["start"]
+        rate = _electric_rate_at(history, start.astimezone(tz).date())
+        if rate is not None:
+            priced.append((start, row["state"] * rate))
+    if not priced:
+        return
+
+    last_ts = await _get_last_statistic_start(hass, stat_id)
+    if rewrite:
+        # Never rewrite a truncated window and leave a stale cumulative tail.
+        if priced[-1][0].timestamp() < last_ts:
+            return
+    else:
+        priced = [(start, cost) for start, cost in priced if start.timestamp() > last_ts]
+    if not priced:
+        return
+    running_sum = await _get_sum_before(hass, stat_id, priced[0][0])
+    stats: list[StatisticData] = []
+    for start, cost in priced:
+        running_sum += cost
+        stats.append(StatisticData(start=start, state=cost, sum=running_sum))
+
+    # Match the existing billed-cost series and HA's Opower convention.
+    metadata = _build_statistic_metadata(stat_id, name, None, None)
+    async_add_external_statistics(hass, metadata, stats)
 
 
 def _parse_bill_date(date_str: str) -> date | None:
