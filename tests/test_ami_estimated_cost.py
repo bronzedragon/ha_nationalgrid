@@ -8,6 +8,7 @@ import pytest
 from custom_components.national_grid_us.statistics import (
     _electric_rate_at,
     _electric_rate_history,
+    _import_interval_stats_electric,
     _import_verified_cost,
 )
 
@@ -73,3 +74,95 @@ async def test_no_truncated_rewrite(mock_last, mock_add, hass) -> None:
     mock_last.return_value = datetime(2026, 12, 3, tzinfo=UTC).timestamp()
     await _import_verified_cost(hass, "200", "acct1", READINGS, BILLS, rewrite=True)
     mock_add.assert_not_called()
+
+
+@patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
+@patch("custom_components.national_grid_us.statistics.get_instance")
+@patch(
+    "custom_components.national_grid_us.statistics._get_last_statistic_start",
+    new_callable=AsyncMock,
+)
+async def test_provisional_cost_tracks_usage_cutoff(
+    mock_last, mock_recorder, mock_add, hass
+) -> None:
+    """Rebuild cost with usage; advancing verified coverage removes old costs."""
+    reads = [
+        {"startTime": "2026-12-02T09:00:00Z", "value": 8.0},
+        {"startTime": "2026-12-02T10:00:00Z", "value": 1.5},
+        {"startTime": "2026-12-02T10:15:00Z", "value": 0.5},
+        {"startTime": "2026-12-02T10:30:00Z", "value": -3.0},
+        {"startTime": "2026-12-02T11:00:00Z", "value": 4.0},
+    ]
+    usage_id = "national_grid_us:acct1_200_electric_interval_usage"
+    cost_id = "national_grid_us:acct1_200_electric_interval_cost"
+
+    def cost_rows():
+        return next(
+            call.args[2]
+            for call in mock_add.call_args_list
+            if call.args[1]["statistic_id"] == cost_id
+        )
+
+    mock_last.return_value = datetime(2026, 12, 2, 9, tzinfo=UTC).timestamp()
+    await _import_interval_stats_electric(
+        hass, "200", "acct1", reads, bill_history=BILLS
+    )
+    mock_recorder.return_value.async_clear_statistics.assert_any_call(
+        [usage_id, cost_id]
+    )
+    rows = cost_rows()
+    assert [row["state"] for row in rows] == pytest.approx([0.45, 0.9])
+    assert rows[-1]["sum"] == pytest.approx(1.35)
+
+    # Repeat the same window, then advance AMI coverage by one hour.
+    mock_add.reset_mock()
+    await _import_interval_stats_electric(
+        hass, "200", "acct1", reads, bill_history=BILLS
+    )
+    assert cost_rows() == rows
+    mock_add.reset_mock()
+    mock_last.return_value = datetime(2026, 12, 2, 10, tzinfo=UTC).timestamp()
+    await _import_interval_stats_electric(
+        hass, "200", "acct1", reads, bill_history=BILLS
+    )
+    assert len(cost_rows()) == 1
+    assert cost_rows()[0]["start"] == datetime(2026, 12, 2, 11, tzinfo=UTC)
+    assert cost_rows()[0]["sum"] == pytest.approx(0.9)
+
+    # No remaining provisional usage: clear both series and write no cost.
+    mock_add.reset_mock()
+    mock_recorder.return_value.async_clear_statistics.reset_mock()
+    mock_last.return_value = datetime(2026, 12, 2, 11, tzinfo=UTC).timestamp()
+    await _import_interval_stats_electric(
+        hass, "200", "acct1", reads, bill_history=BILLS
+    )
+    mock_recorder.return_value.async_clear_statistics.assert_any_call(
+        [usage_id, cost_id]
+    )
+    mock_add.assert_not_called()
+
+
+@patch("custom_components.national_grid_us.statistics.async_add_external_statistics")
+@patch("custom_components.national_grid_us.statistics.get_instance")
+@patch(
+    "custom_components.national_grid_us.statistics._get_last_statistic_start",
+    new_callable=AsyncMock,
+)
+async def test_provisional_cost_missing_rate(
+    mock_last, mock_recorder, mock_add, hass
+) -> None:
+    """Missing bill history clears stale cost without inventing a zero price."""
+    mock_last.return_value = datetime(2026, 12, 2, 9, tzinfo=UTC).timestamp()
+    await _import_interval_stats_electric(
+        hass,
+        "200",
+        "acct1",
+        [{"startTime": "2026-12-02T10:00:00Z", "value": 1.0}],
+        bill_history=[],
+    )
+    mock_recorder.return_value.async_clear_statistics.assert_called_once_with([
+        "national_grid_us:acct1_200_electric_interval_usage",
+        "national_grid_us:acct1_200_electric_interval_cost",
+    ])
+    assert mock_add.call_count == 1
+    assert mock_add.call_args.args[1]["statistic_id"].endswith("_interval_usage")

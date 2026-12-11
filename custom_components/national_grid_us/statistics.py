@@ -250,7 +250,11 @@ async def async_import_all_statistics(
         if meter_data is None:
             continue
         await _import_interval_stats_electric(
-            hass, meter_data.service_point, meter_data.account_id, reads
+            hass,
+            meter_data.service_point,
+            meter_data.account_id,
+            reads,
+            bill_history=data.electric_bill_history.get(meter_data.account_id, []),
         )
 
     # Import billed usage/cost for meters without AMI data
@@ -542,6 +546,8 @@ async def _import_interval_stats_electric(
     service_point: str,
     account_id: str,
     reads: list,
+    *,
+    bill_history: list | None = None,
 ) -> None:
     """Import interval stats for electric meters, split by direction.
 
@@ -556,6 +562,7 @@ async def _import_interval_stats_electric(
         account_id,
         reads,
         consumption_only=True,
+        bill_history=bill_history,
     )
 
     has_negative = any(float(r.get("value", 0)) < 0 for r in reads)
@@ -613,6 +620,7 @@ async def _import_interval_stats(  # noqa: PLR0913
     *,
     consumption_only: bool = False,
     return_only: bool = False,
+    bill_history: list | None = None,
 ) -> None:
     """Import 15-min interval stats for a single electric meter.
 
@@ -669,7 +677,11 @@ async def _import_interval_stats(  # noqa: PLR0913
 
     # Clear existing stats then yield to event loop before writing new ones
     recorder = get_instance(hass)
-    recorder.async_clear_statistics([stat_id])
+    clear_ids = [stat_id]
+    cost_id = f"{DOMAIN}:{prefix}_electric_interval_cost".lower()
+    if consumption_only and bill_history is not None:
+        clear_ids.append(cost_id)
+    recorder.async_clear_statistics(clear_ids)
     await asyncio.sleep(0)
 
     hourly_buckets = _bucket_interval_reads(
@@ -700,6 +712,9 @@ async def _import_interval_stats(  # noqa: PLR0913
         "energy",
     )
     async_add_external_statistics(hass, metadata, stats)
+
+    if consumption_only and bill_history:
+        _import_provisional_cost(hass, cost_id, display, stats, bill_history)
 
     _LOGGER.info(
         "Imported %s interval %s stats for %s (sum=%.3f)",
@@ -841,6 +856,33 @@ def _electric_rate_at(
         / sum(usage for _, _, usage in completed),
         4,
     )
+
+
+def _import_provisional_cost(
+    hass: HomeAssistant,
+    statistic_id: str,
+    display: str,
+    usage: list[StatisticData],
+    bill_history: list,
+) -> None:
+    """Price the exact provisional consumption rows after the AMI cutoff."""
+    history = _electric_rate_history(bill_history)
+    tz = dt_util.get_default_time_zone()
+    stats: list[StatisticData] = []
+    running_sum = 0.0
+    for row in usage:
+        start = row["start"]
+        rate = _electric_rate_at(history, start.astimezone(tz).date())
+        if rate is None:
+            continue
+        cost = row["state"] * rate
+        running_sum += cost
+        stats.append(StatisticData(start=start, state=cost, sum=running_sum))
+    if stats:
+        metadata = _build_statistic_metadata(
+            statistic_id, f"{display} Electric Interval Estimated Cost", None, None
+        )
+        async_add_external_statistics(hass, metadata, stats)
 
 
 async def _import_verified_cost(  # noqa: PLR0913
