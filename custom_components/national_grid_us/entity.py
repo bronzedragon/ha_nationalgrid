@@ -123,7 +123,7 @@ class NationalGridEntity(CoordinatorEntity[NationalGridDataUpdateCoordinator]):
             (DOMAIN, account_id), self.coordinator.config_entry.entry_id
         )
         if account_device is not None:
-            device_info["via_device_id"] = account_device.id
+            device_info.via_device_id = account_device.id
 
     @property
     def account_id(self) -> str | None:
