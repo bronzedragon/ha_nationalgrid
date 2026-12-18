@@ -66,6 +66,7 @@ async def test_import_all_statistics_no_data(hass) -> None:
 @patch("custom_components.national_grid_us.statistics.get_instance")
 async def test_import_hourly_stats(mock_get_instance, mock_add_stats, hass) -> None:
     """Test 15-min AMI stats import for electric meter."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [
@@ -94,6 +95,7 @@ async def test_import_hourly_stats(mock_get_instance, mock_add_stats, hass) -> N
 @patch("custom_components.national_grid_us.statistics.get_instance")
 async def test_import_hourly_stats_gas(mock_get_instance, mock_add_stats, hass) -> None:
     """Test gas usage values are imported directly as therms."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [{"date": "2025-01-15T10:00:00.000Z", "quantity": 10.0}]
@@ -124,6 +126,7 @@ async def test_import_hourly_stats_with_existing_sum(
             {"sum": 10.0, "start": 1736935200.0}  # 2025-01-15T10:00:00 UTC
         ]
     }
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         return_value=existing
     )
@@ -152,6 +155,7 @@ async def test_import_hourly_stats_skips_empty_date(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test readings with empty date are skipped."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [{"date": "", "quantity": 5.0}]
@@ -171,6 +175,7 @@ async def test_import_hourly_stats_skips_bad_date(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test readings with unparseable date are skipped."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [{"date": "not-a-date", "quantity": 5.0}]
@@ -203,6 +208,7 @@ async def test_import_hourly_stats_imports_all_new_data(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test all new readings are imported regardless of age."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     # Both recent and old readings should be imported (no cutoff)
@@ -284,6 +290,7 @@ async def test_import_meter_statistics_electric(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test async_import_meter_statistics imports electric stats for one SP."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [{"date": "2025-01-15T10:00:00.000Z", "quantity": 7.0}]
@@ -309,6 +316,7 @@ async def test_import_meter_statistics_gas(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test async_import_meter_statistics imports gas stats for one SP."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [{"date": "2025-01-15T10:00:00.000Z", "quantity": 4.0}]
@@ -384,6 +392,7 @@ async def test_import_interval_stats_electric(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test interval stats are imported when interval_reads are present."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -411,6 +420,7 @@ async def test_import_interval_stats_with_negative_values(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test that negative interval reads produce a separate return stats series."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -437,6 +447,7 @@ async def test_import_interval_stats_no_data_within_window(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test that old interval reads (before cutoff) produce no stats."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -485,6 +496,7 @@ async def test_import_interval_stats_excludes_ami_covered_hours(
             return {stat_id: [{"start": ami_covered_hour.timestamp(), "sum": 5.0}]}
         return {}
 
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         side_effect=_executor_job
     )
@@ -535,6 +547,7 @@ def _mock_ami_last_hours(mock_get_instance, last_by_stat_id: dict) -> None:
             return {stat_id: [{"start": start, "sum": 5.0}]}
         return {}
 
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         side_effect=_executor_job
     )
@@ -645,6 +658,7 @@ async def test_get_ami_last_covered_hour_returns_datetime(
     """Test the AMI hourly stat's last hour is returned as a UTC datetime."""
     stat_id = "national_grid_us:acct1_SP1_electric_hourly_usage"
     last_hour_ts = (datetime.now(tz=UTC) - timedelta(hours=5)).timestamp()
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         return_value={stat_id: [{"start": last_hour_ts, "sum": 5.0}]}
     )
@@ -659,6 +673,7 @@ async def test_get_ami_last_covered_hour_returns_none_when_no_stats(
     mock_get_instance, hass
 ) -> None:
     """Test None is returned when the AMI hourly stat has no rows yet."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     result = await get_ami_last_covered_hour(hass, "SP1", "acct1")
@@ -797,6 +812,7 @@ async def test_midnight_refresh_continues_from_existing_sum(
             {"sum": 50.0, "start": 1736848800.0}
         ]
     }
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         return_value=existing
     )
@@ -828,6 +844,7 @@ async def test_midnight_refresh_no_existing_stats(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test midnight refresh with no pre-window stats starts sum from 0."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -859,6 +876,7 @@ async def test_import_hourly_stats_with_negative_returns_two_series(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test negative AMI readings produce both consumption and return series."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -897,6 +915,7 @@ async def test_midnight_refresh_readings_with_no_date(
     Covers the 'if not date_str: continue' branch inside the midnight refresh
     earliest-timestamp loop (statistics.py _get_last_sum_and_ts).
     """
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     mock_get_instance.return_value.async_clear_statistics = MagicMock()
 
@@ -963,6 +982,7 @@ async def test_import_ami_stats_with_negative_creates_return_series(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test negative AMI readings produce a separate electric return stat series."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     readings = [
@@ -1039,6 +1059,7 @@ def _gas_bill(read_from: str, read: str, therms: float, charges: float) -> dict:
 @patch("custom_components.national_grid_us.statistics.get_instance")
 async def test_import_billed_stats_gas(mock_get_instance, mock_add_stats, hass) -> None:
     """Test non-AMI gas bills are spread evenly over their billing periods."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     coordinator = _make_billed_coordinator(
         meters={"SP1": _make_non_ami_meter("Gas")},
@@ -1075,6 +1096,7 @@ async def test_import_billed_stats_continues_sum(
 ) -> None:
     """Test the billed window continues from the last sum before it."""
     sid = "national_grid_us:acct1_sp1_electric_billed_usage"
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(
         return_value={sid: [{"sum": 50.0}, {"sum": 100.0}]}
     )
@@ -1104,6 +1126,7 @@ async def test_import_billed_stats_skips_future_days(
 ) -> None:
     """Test days that have not started yet are not imported."""
     freezer.move_to("2025-03-10 20:00:00+00:00")
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     coordinator = _make_billed_coordinator(
         meters={"SP1": _make_non_ami_meter("Gas")},
@@ -1126,6 +1149,7 @@ async def test_import_billed_stats_skips_ami_and_ambiguous_meters(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test AMI meters and several non-AMI meters of one fuel are skipped."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
     ami_meter = _make_non_ami_meter("Electric", "SP3")
     ami_meter.meter["hasAmiSmartMeter"] = True
@@ -1157,6 +1181,7 @@ async def test_import_billed_stats_per_account_when_service_points_repeat(
     mock_get_instance, mock_add_stats, hass
 ) -> None:
     """Test accounts sharing a service point number each get their own series."""
+    mock_get_instance.return_value.async_block_till_done = AsyncMock()
     mock_get_instance.return_value.async_add_executor_job = AsyncMock(return_value={})
 
     def meter(account_id: str, fuel_type: str) -> MeterData:

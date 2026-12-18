@@ -146,13 +146,31 @@ async def async_import_meter_statistics(
     Used by the Force Refresh button and coordinator.async_force_refresh_meter()
     to re-import one meter's history without touching any other meters.
     """
+    async with _statistics_import_lock(hass):
+        await _import_meter_statistics(
+            hass, coordinator, key, force_import_all=force_import_all
+        )
+        if coordinator.data is not None:
+            await get_instance(hass).async_block_till_done()
+
+
+def _statistics_import_lock(hass: HomeAssistant) -> asyncio.Lock:
+    """Serialize scheduled and manual statistics imports on this HA instance."""
+    return hass.data.setdefault(f"{DOMAIN}_statistics_lock", asyncio.Lock())
+
+
+async def _import_meter_statistics(
+    hass: HomeAssistant,
+    coordinator: NationalGridDataUpdateCoordinator,
+    key: str,
+    *,
+    force_import_all: bool,
+) -> None:
+    """Import a meter while the shared statistics lock is held."""
     data = coordinator.data
     if data is None:
         return
     ami_readings = data.ami_usages.get(key, [])
-    if not ami_readings:
-        _LOGGER.debug("No AMI readings for %s — nothing to import", key)
-        return
     meter_data = data.meters.get(key)
     if meter_data is None:
         _LOGGER.debug("No meter data for %s — skipping import", key)
@@ -164,6 +182,8 @@ async def async_import_meter_statistics(
 
     account_id = meter_data.account_id
     if is_gas:
+        if not ami_readings:
+            return
         await _import_hourly_stats(
             hass,
             service_point,
@@ -173,14 +193,30 @@ async def async_import_meter_statistics(
             force_import_all=force_import_all,
         )
     else:
-        await _import_hourly_stats_electric(
-            hass,
-            service_point,
-            account_id,
-            ami_readings,
-            force_import_all=force_import_all,
-            bill_history=data.electric_bill_history.get(account_id, []),
-        )
+        bills = data.electric_bill_history.get(account_id, [])
+        if ami_readings or meter_data.meter.get("hasAmiSmartMeter"):
+            await _import_hourly_stats_electric(
+                hass,
+                service_point,
+                account_id,
+                ami_readings,
+                force_import_all=force_import_all,
+                bill_history=bills,
+            )
+        if key in data.interval_reads:
+            # Reconcile the provisional series with newly committed AMI coverage.
+            await get_instance(hass).async_block_till_done()
+            await _import_interval_stats_electric(
+                hass,
+                service_point,
+                account_id,
+                data.interval_reads[key],
+                bill_history=bills,
+            )
+        elif meter_data.meter.get("hasAmiSmartMeter"):
+            await _reconcile_retained_interval_stats(
+                hass, service_point, account_id, bills
+            )
 
 
 async def async_import_all_statistics(
@@ -188,6 +224,17 @@ async def async_import_all_statistics(
     coordinator: NationalGridDataUpdateCoordinator,
 ) -> None:
     """Import energy usage statistics based on available data."""
+    async with _statistics_import_lock(hass):
+        await _import_all_statistics(hass, coordinator)
+        if coordinator.data is not None:
+            await get_instance(hass).async_block_till_done()
+
+
+async def _import_all_statistics(
+    hass: HomeAssistant,
+    coordinator: NationalGridDataUpdateCoordinator,
+) -> None:
+    """Run a statistics cycle while the shared lock is held."""
     data = coordinator.data
     if data is None:
         _LOGGER.info("No data available to import statistics")
@@ -213,17 +260,20 @@ async def async_import_all_statistics(
         mode,
     )
 
-    # Import AMI data for all meters
-    for key, ami_readings in data.ami_usages.items():
-        meter_data = data.meters.get(key)
-        if meter_data is None:
+    # Include smart meters with no recent API readings: old recorder usage
+    # may still be eligible for cost backfill.
+    for key, meter_data in data.meters.items():
+        if key not in data.ami_usages and not meter_data.meter.get("hasAmiSmartMeter"):
             continue
+        ami_readings = data.ami_usages.get(key, [])
         sp = meter_data.service_point
         fuel_type = str(meter_data.meter.get("fuelType", ""))
         is_gas = fuel_type == "Gas"
         account_id = meter_data.account_id
 
         if is_gas:
+            if not ami_readings:
+                continue
             await _import_hourly_stats(
                 hass,
                 sp,
@@ -243,6 +293,17 @@ async def async_import_all_statistics(
                 is_midnight_refresh=is_midnight_refresh,
                 bill_history=data.electric_bill_history.get(account_id, []),
             )
+            if key not in data.interval_reads and meter_data.meter.get(
+                "hasAmiSmartMeter"
+            ):
+                await _reconcile_retained_interval_stats(
+                    hass, sp, account_id, data.electric_bill_history.get(account_id, [])
+                )
+
+    # The external-statistics API queues writes. Wait until hourly usage is
+    # committed before querying the AMI cutoff for each provisional series.
+    if any(key in data.meters for key in data.interval_reads):
+        await get_instance(hass).async_block_till_done()
 
     # Import interval read stats (electric only; always cleared and reimported)
     for key, reads in data.interval_reads.items():
@@ -278,22 +339,20 @@ async def _import_hourly_stats_electric(  # noqa: PLR0913
     Creates separate consumption (positive) and return (negative)
     statistics to match OPower / Energy Dashboard conventions.
     """
-    await _import_hourly_stats(
-        hass,
-        service_point,
-        account_id,
-        readings,
-        is_gas=False,
-        consumption_only=True,
-        force_import_all=force_import_all,
-        is_midnight_refresh=is_midnight_refresh,
-    )
+    if readings:
+        await _import_hourly_stats(
+            hass,
+            service_point,
+            account_id,
+            readings,
+            is_gas=False,
+            consumption_only=True,
+            force_import_all=force_import_all,
+            is_midnight_refresh=is_midnight_refresh,
+        )
 
     if bill_history:
-        await _import_verified_cost(
-            hass, service_point, account_id, readings, bill_history,
-            rewrite=force_import_all or is_midnight_refresh,
-        )
+        await _import_verified_cost(hass, service_point, account_id, bill_history)
 
     has_negative = any(float(r.get("quantity", 0)) < 0 for r in readings)
     if has_negative:
@@ -354,6 +413,31 @@ async def _import_hourly_stats(  # noqa: PLR0913
         )
         return
 
+    if force_import_all or is_midnight_refresh:
+        # Keep any previously stored hours omitted by a shorter API window,
+        # and recompute the cumulative tail after corrections.
+        earliest = _earliest_ami_hour(readings)
+        if earliest is not None:
+            stored = await get_instance(hass).async_add_executor_job(
+                partial(
+                    statistics_during_period,
+                    hass,
+                    earliest,
+                    None,
+                    {stat_id},
+                    "hour",
+                    None,
+                    {"state", "sum"},
+                )
+            )
+            stats = _merge_usage_rows(
+                stats, stored.get(stat_id, []), earliest, last_sum
+            )
+            if not stats:
+                _LOGGER.warning("Cannot safely reconcile retained usage for %s", stat_id)
+                return
+            running_sum = stats[-1]["sum"]
+
     metadata = _build_statistic_metadata(
         stat_id,
         stat_name,
@@ -370,6 +454,43 @@ async def _import_hourly_stats(  # noqa: PLR0913
     )
 
 
+def _earliest_ami_hour(readings: list) -> datetime | None:
+    """Find the first UTC hourly bucket, not the first quarter-hour."""
+    earliest = None
+    for reading in readings:
+        dt = _parse_ami_datetime(str(reading.get("date", "")))
+        if dt is not None:
+            bucket = dt.replace(minute=0, second=0, microsecond=0)
+            if earliest is None or bucket < earliest:
+                earliest = bucket
+    return earliest
+
+
+def _merge_usage_rows(
+    incoming: list[StatisticData],
+    existing: list[dict],
+    earliest: datetime,
+    baseline: float,
+) -> list[StatisticData]:
+    """Overlay corrected hours while retaining all other recorded usage."""
+    amounts = {row["start"]: row["state"] for row in incoming}
+    for row in existing:
+        start = datetime.fromtimestamp(row["start"], UTC)
+        if start < earliest or start in amounts:
+            continue
+        # Never silently discard a retained hour whose state cannot be read.
+        if not _valid_nonnegative(row.get("state")):
+            return []
+        amounts[start] = row["state"]
+
+    stats: list[StatisticData] = []
+    running_sum = baseline
+    for start, quantity in sorted(amounts.items()):
+        running_sum += quantity
+        stats.append(StatisticData(start=start, state=quantity, sum=running_sum))
+    return stats
+
+
 async def _get_last_sum_and_ts(  # noqa: PLR0913
     hass: HomeAssistant,
     statistic_id: str,
@@ -379,72 +500,19 @@ async def _get_last_sum_and_ts(  # noqa: PLR0913
     readings: list,
     is_midnight_refresh: bool,
 ) -> tuple[float, float]:
-    """Return (last_sum, last_ts) from recorder, or (0, 0) if forcing.
-
-    For midnight refresh, imports all data in the 5-day window by:
-    1. Finding the earliest reading timestamp
-    2. Querying for the last statistic before that timestamp
-    3. Returning that sum with last_ts set to 0 (to import all readings)
-    """
-    if force_import_all:
-        _LOGGER.info(
-            "Force import mode for %s - will import all %d readings (fills gaps)",
-            statistic_id,
-            reading_count,
-        )
-        return 0.0, 0.0
-
-    if is_midnight_refresh and readings:
-        # Find earliest timestamp in the readings
-        earliest_ts: float | None = None
-        for reading in readings:
-            date_str = str(reading.get("date", ""))
-            if not date_str:
-                continue
-            dt = _parse_ami_datetime(date_str)
-            if dt is not None:
-                ts = dt.timestamp()
-                if earliest_ts is None or ts < earliest_ts:
-                    earliest_ts = ts
-
-        if earliest_ts is not None:
-            # Query for statistics before the 5-day window
-            earliest_dt = datetime.fromtimestamp(earliest_ts, tz=UTC)
-            stats = await get_instance(hass).async_add_executor_job(
-                partial(
-                    statistics_during_period,
-                    hass,
-                    datetime.fromtimestamp(0, tz=UTC),  # From epoch
-                    earliest_dt,  # Until start of window
-                    {statistic_id},
-                    "hour",
-                    None,
-                    {"sum"},
-                )
-            )
-
-            if stats.get(statistic_id):
-                # Get the last (most recent) statistic before the window
-                last_stat = stats[statistic_id][-1]
-                last_sum = last_stat.get("sum") or 0.0
-                _LOGGER.info(
-                    "Midnight refresh for %s: importing all %d readings "
-                    "in 5-day window (continuing from sum=%.3f before %s)",
-                    statistic_id,
-                    reading_count,
-                    last_sum,
-                    earliest_dt.strftime("%Y-%m-%d %H:%M UTC"),
-                )
-                # Return last_ts=0 to import all readings in window
-                return last_sum, 0.0
-
+    """Return the append cursor, or the sum before a rewrite window."""
+    if force_import_all or is_midnight_refresh:
+        earliest = _earliest_ami_hour(readings)
+        if earliest is not None:
+            baseline = await _get_sum_before(hass, statistic_id, earliest)
             _LOGGER.info(
-                "Midnight refresh for %s: importing all %d readings "
-                "in 5-day window (no pre-existing stats, starting from 0)",
+                "Rewrite window for %s: %d readings from %s (baseline=%.3f)",
                 statistic_id,
                 reading_count,
+                earliest,
+                baseline,
             )
-            return 0.0, 0.0
+            return baseline, 0.0
 
     # Normal incremental mode
     last = await get_instance(hass).async_add_executor_job(
@@ -574,6 +642,59 @@ async def _import_interval_stats_electric(
             reads,
             return_only=True,
         )
+
+
+async def _reconcile_retained_interval_stats(
+    hass: HomeAssistant,
+    service_point: str,
+    account_id: str,
+    bill_history: list,
+) -> None:
+    """Trim retained provisional consumption even when interval data is absent.
+
+    After a restart or a failed interval request, use the existing hourly
+    consumption states as the input, not a new estimate of the underlying kWh.
+    Only the newly verified hours are removed; the unverified tail survives.
+    """
+    usage_id = f"{DOMAIN}:{account_id}_{service_point}_electric_interval_usage"
+    recorder = get_instance(hass)
+    await recorder.async_block_till_done()
+    verified_id, *_ = _resolve_hourly_stat_info(
+        service_point, account_id, is_gas=False, return_only=False
+    )
+    if not await _get_last_statistic_start(hass, verified_id):
+        # With no verified data there is no basis for trimming retained hours.
+        return
+    rows = await recorder.async_add_executor_job(
+        partial(
+            statistics_during_period,
+            hass,
+            datetime.fromtimestamp(0, tz=UTC),
+            None,
+            {usage_id},
+            "hour",
+            None,
+            {"state"},
+        )
+    )
+    stored = rows.get(usage_id, [])
+    if not stored or any(not _valid_nonnegative(row.get("state")) for row in stored):
+        return
+    reads = [
+        {
+            "startTime": datetime.fromtimestamp(row["start"], UTC).isoformat(),
+            "value": row["state"],
+        }
+        for row in stored
+    ]
+    await _import_interval_stats(
+        hass,
+        service_point,
+        account_id,
+        reads,
+        consumption_only=True,
+        bill_history=bill_history,
+    )
 
 
 async def _get_last_statistic_start(hass: HomeAssistant, statistic_id: str) -> float:
@@ -885,52 +1006,107 @@ def _import_provisional_cost(
         async_add_external_statistics(hass, metadata, stats)
 
 
-async def _import_verified_cost(  # noqa: PLR0913
+def _valid_nonnegative(value: object) -> bool:
+    """Check a recorder value before using it in a cumulative total."""
+    return isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
+def _reconcile_cost_rows(
+    usage: list[dict],
+    existing: list[dict],
+    history: list[tuple[date, float, float]],
+) -> list[StatisticData]:
+    """Return the changed cost suffix, preserving previously priced hours.
+
+    The recorder's hourly states are canonical kWh quantities; never derive
+    quantities from cumulative differences or a truncated API fetch window.
+    Missing rates or missing usage must not erase already recorded cost.
+    """
+    old = {row["start"]: row for row in existing}
+    priced = {
+        timestamp: row["state"]
+        for timestamp, row in old.items()
+        if _valid_nonnegative(row.get("state"))
+    }
+    tz = dt_util.get_default_time_zone()
+    rates: dict[date, float | None] = {}
+    for row in usage:
+        if not _valid_nonnegative(row.get("state")):
+            continue
+        timestamp = row["start"]
+        day = datetime.fromtimestamp(timestamp, UTC).astimezone(tz).date()
+        if day not in rates:
+            rates[day] = _electric_rate_at(history, day)
+        rate = rates[day]
+        if rate is not None:
+            cost = row["state"] * rate
+            if _valid_nonnegative(cost):
+                priced[timestamp] = cost
+
+    # Recompute cumulative sums in chronological order, writing only the
+    # suffix affected by new, backfilled or corrected hours.
+    running_sum = 0.0
+    changed: list[StatisticData] = []
+    for timestamp, cost in sorted(priced.items()):
+        running_sum += cost
+        previous = old.get(timestamp, {})
+        if (
+            changed
+            or not _valid_nonnegative(previous.get("state"))
+            or not _valid_nonnegative(previous.get("sum"))
+            or not math.isclose(previous["state"], cost, rel_tol=0, abs_tol=1e-9)
+            or not math.isclose(previous["sum"], running_sum, rel_tol=0, abs_tol=1e-9)
+        ):
+            changed.append(
+                StatisticData(
+                    start=datetime.fromtimestamp(timestamp, UTC),
+                    state=cost,
+                    sum=running_sum,
+                )
+            )
+    return changed
+
+
+async def _import_verified_cost(
     hass: HomeAssistant,
     service_point: str,
     account_id: str,
-    readings: list,
     bill_history: list,
-    *,
-    rewrite: bool,
 ) -> None:
-    """Import estimated costs using the same UTC usage buckets as verified AMI."""
+    """Backfill and reconcile costs from retained verified hourly usage."""
     history = _electric_rate_history(bill_history)
     if not history:
         return
+    usage_id, *_ = _resolve_hourly_stat_info(
+        service_point, account_id, is_gas=False, return_only=False
+    )
     stat_id = f"{DOMAIN}:{account_id}_{service_point}_electric_hourly_cost".lower()
     name = f"{account_id}-{service_point} Electric Hourly Estimated Cost"
-    tz = dt_util.get_default_time_zone()
-    usage, _ = _build_hourly_stat_list(
-        readings, 0.0, 0.0, consumption_only=True
-    )
-    priced = []
-    for row in usage:
-        start = row["start"]
-        rate = _electric_rate_at(history, start.astimezone(tz).date())
-        if rate is not None:
-            priced.append((start, row["state"] * rate))
-    if not priced:
-        return
 
-    last_ts = await _get_last_statistic_start(hass, stat_id)
-    if rewrite:
-        # Never rewrite a truncated window and leave a stale cumulative tail.
-        if priced[-1][0].timestamp() < last_ts:
-            return
-    else:
-        priced = [(start, cost) for start, cost in priced if start.timestamp() > last_ts]
-    if not priced:
+    recorder = get_instance(hass)
+    await recorder.async_block_till_done()
+    rows = await recorder.async_add_executor_job(
+        partial(
+            statistics_during_period,
+            hass,
+            datetime.fromtimestamp(0, tz=UTC),
+            None,
+            {usage_id, stat_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+    )
+    stats = _reconcile_cost_rows(
+        rows.get(usage_id, []), rows.get(stat_id, []), history
+    )
+    if not stats:
         return
-    running_sum = await _get_sum_before(hass, stat_id, priced[0][0])
-    stats: list[StatisticData] = []
-    for start, cost in priced:
-        running_sum += cost
-        stats.append(StatisticData(start=start, state=cost, sum=running_sum))
 
     # Match the existing billed-cost series and HA's Opower convention.
     metadata = _build_statistic_metadata(stat_id, name, None, None)
     async_add_external_statistics(hass, metadata, stats)
+    _LOGGER.info("Reconciled %d hourly estimated costs for %s", len(stats), stat_id)
 
 
 def _parse_bill_date(date_str: str) -> date | None:
